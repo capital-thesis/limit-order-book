@@ -7,6 +7,7 @@
 
 using lob::Event;
 using lob::FastBook;
+using lob::FastTotals;
 using lob::NewOrder;
 using lob::OrderType;
 using lob::Price;
@@ -169,5 +170,93 @@ TEST(BookModify, UpAfterPartialFillRestsWithNewRemainder) {
   expect_events(c, {ev::modified(1, 100, 12, 8), ev::rested(1, 100, 8)});
   EXPECT_EQ(b.resting_qty(), 8);
   EXPECT_EQ(b.totals().increased, 2);
+  b.check_invariants();
+}
+
+// S5.3: rejects. Each leaves the book unchanged and emits only Rejected.
+
+TEST(BookModify, RejectUnknownOrderIncludingCancelledId) {
+  FastBook b(90, 110, 16);
+  Collect c;
+  b.add(limit(Side::Buy, 100, 5), c);  // id 1
+  c.events.clear();
+  b.modify(99, 5, 100, c);
+  expect_events(c, {ev::rejected(99, RejectReason::UnknownOrder)});
+  b.cancel(1, c);
+  c.events.clear();
+  b.modify(1, 5, 100, c);
+  expect_events(c, {ev::rejected(1, RejectReason::UnknownOrder)});
+  EXPECT_EQ(b.resting_qty(), 0);
+  b.check_invariants();
+}
+
+TEST(BookModify, RejectInvalidQtyAndBookUnchanged) {
+  FastBook b(90, 110, 16);
+  Collect c;
+  b.add(limit(Side::Buy, 100, 5), c);  // id 1
+  c.events.clear();
+  b.modify(1, 0, 100, c);
+  b.modify(1, -2, 100, c);
+  expect_events(c, {
+      ev::rejected(1, RejectReason::InvalidQty),
+      ev::rejected(1, RejectReason::InvalidQty),
+  });
+  EXPECT_EQ(b.resting_qty(), 5);
+  EXPECT_EQ(b.totals().rejected, 0);
+  EXPECT_EQ(b.totals().reduced, 0);
+  b.check_invariants();
+}
+
+TEST(BookModify, RejectOutOfBandPrice) {
+  FastBook b(90, 110, 16);
+  Collect c;
+  b.add(limit(Side::Buy, 100, 5), c);  // id 1
+  c.events.clear();
+  b.modify(1, 5, 89, c);
+  b.modify(1, 5, 111, c);
+  expect_events(c, {
+      ev::rejected(1, RejectReason::OutOfBand),
+      ev::rejected(1, RejectReason::OutOfBand),
+  });
+  ASSERT_TRUE(b.best_bid().has_value());
+  EXPECT_EQ(*b.best_bid(), 100);
+  b.check_invariants();
+}
+
+TEST(BookModify, RejectTotalNotAboveFilledThenAcceptAtExactlyFilledPlusOne) {
+  FastBook b(90, 110, 16);
+  Collect c;
+  b.add(limit(Side::Buy, 100, 10), c);  // id 1
+  b.submit(limit(Side::Sell, 100, 4, Tif::Ioc), c);  // id 2 fills 4 of id 1
+  c.events.clear();
+  b.modify(1, 4, 100, c);  // equal to filled
+  b.modify(1, 3, 100, c);  // below filled
+  expect_events(c, {
+      ev::rejected(1, RejectReason::QtyNotAboveFilled),
+      ev::rejected(1, RejectReason::QtyNotAboveFilled),
+  });
+  EXPECT_EQ(b.resting_qty(), 6);
+  // filled + 1 is the smallest accepted total; same price, so it keeps priority.
+  c.events.clear();
+  b.modify(1, 5, 100, c);
+  expect_events(c, {ev::modified(1, 100, 5, 1)});
+  EXPECT_EQ(b.resting_qty(), 1);
+  EXPECT_EQ(b.totals().reduced, 5);
+  b.check_invariants();
+}
+
+TEST(BookModify, RejectsNeverTouchSubmittedOrRejectedTotals) {
+  FastBook b(90, 110, 16);
+  Collect c;
+  b.add(limit(Side::Buy, 100, 5), c);  // id 1
+  const FastTotals before = b.totals();
+  b.modify(7, 5, 100, c);
+  b.modify(1, 0, 100, c);
+  b.modify(1, 5, 200, c);
+  const FastTotals after = b.totals();
+  EXPECT_EQ(after.submitted, before.submitted);
+  EXPECT_EQ(after.rejected, before.rejected);
+  EXPECT_EQ(after.increased, before.increased);
+  EXPECT_EQ(after.reduced, before.reduced);
   b.check_invariants();
 }

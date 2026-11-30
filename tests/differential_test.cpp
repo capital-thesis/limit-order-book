@@ -23,15 +23,20 @@ struct Collect {
   void operator()(const lob::Event& e) { events.push_back(e); }
 };
 
+enum class Kind : std::uint8_t { Add, Cancel, Modify };
+
 struct Op {
-  bool is_add = false;
+  Kind kind = Kind::Add;
   lob::NewOrder order;
   lob::OrderId target = 0;
+  lob::Qty new_total = 0;
+  lob::Price new_price = 0;
 };
 
 // add-only: GTC limits, buys below mid and sells above, so nothing crosses.
 // full: market, IOC, FOK and GTC limits, near-touch and whole-band prices, so trades happen.
-enum class Mix { AddOnly, Full };
+// modify: full, plus modify ops (WORKLOG S5.3).
+enum class Mix { AddOnly, Full, Modify };
 
 lob::Tif pick_tif(std::mt19937& rng) {
   const unsigned r = rng() % 100;
@@ -49,11 +54,14 @@ lob::Price pick_price(std::mt19937& rng, Mix mix, lob::Side side) {
   return kMin + static_cast<lob::Price>(rng() % (kMax - kMin + 1));          // whole band
 }
 
-// Ids are predictable: every add consumes one, so the generator tracks `issued`.
-Op next_op(std::mt19937& rng, lob::OrderId issued, Mix mix) {
+// Ids are predictable: every add consumes one, so `issued` is the last id handed out.
+// price_of[id] is the price that add was submitted at (index 0 unused).
+Op next_op(std::mt19937& rng, lob::OrderId issued,
+            const std::vector<lob::Price>& price_of, Mix mix) {
+  const bool full = mix != Mix::AddOnly;
   Op op;
   if (rng() % 100 < 65) {
-    op.is_add = true;
+    op.kind = Kind::Add;
     op.order.side = rng() % 2 == 0 ? lob::Side::Buy : lob::Side::Sell;
     const unsigned roll = rng() % 100;
     if (roll < 1) {
@@ -63,21 +71,40 @@ Op next_op(std::mt19937& rng, lob::OrderId issued, Mix mix) {
     } else {
       op.order.qty = 1 + static_cast<lob::Qty>(rng() % 100);
     }
-    if (mix == Mix::Full && rng() % 100 < 10) {
+    if (full && rng() % 100 < 10) {
       op.order.type = lob::OrderType::Market;
       op.order.tif = lob::Tif::Ioc;
       op.order.price = kMid;  // ignored by both books
     } else {
       op.order.type = lob::OrderType::Limit;
-      op.order.tif = mix == Mix::Full ? pick_tif(rng) : lob::Tif::Gtc;
+      op.order.tif = full ? pick_tif(rng) : lob::Tif::Gtc;
       if (rng() % 100 < 3) {
         op.order.price = rng() % 2 == 0 ? kMin - 1 : kMax + 1;  // out of band
       } else {
         op.order.price = pick_price(rng, mix, op.order.side);
       } 
     }  
+  } else if (mix == Mix::Modify && rng() % 100 < 40) {
+    op.kind = Kind::Modify;
+    op.target = 1 + rng() % (issued + 2);  // includes ids that never existed
+    const unsigned roll = rng() % 100;
+    if (roll < 2) {
+      op.new_total = 0;
+    } else if (roll < 4) {
+      op.new_total = -3;
+    } else {
+      op.new_total = 1 + static_cast<lob::Qty>(rng() % 30);
+    }
+    const lob::Side side = rng() % 2 == 0 ? lob::Side::Buy : lob::Side::Sell;
+    if (rng() % 100 < 3) {
+      op.new_price = rng() % 2 == 0 ? kMin - 1 : kMax + 1;
+    } else if (op.target < price_of.size() && rng() % 2 == 0) {
+      op.new_price = price_of[op.target];  // same price: keep-priority path
+    } else {
+      op.new_price = pick_price(rng, Mix::Full, side);
+    }
   } else {
-    op.is_add = false;
+    op.kind = Kind::Cancel;
     op.target = 1 + rng() % (issued + 2);  // includes ids that never existed
   }
   return op;
@@ -86,13 +113,20 @@ Op next_op(std::mt19937& rng, lob::OrderId issued, Mix mix) {
 std::string describe(std::uint32_t seed, int step, const Op& op) {
   std:: ostringstream os;
   os << "seed " << seed << ", step " << step << ", ";
-  if (op.is_add) {
+  switch (op.kind) {
+  case Kind::Add:
     os << (op.order.type == lob::OrderType::Market ? "market " : "limit ")
        << (op.order.side == lob::Side::Buy ? "buy" : "sell")
        << " px " << op.order.price << " qty " << op.order.qty
        << " tif " << static_cast<int>(op.order.tif);
-  } else {
+    break;
+  case Kind::Cancel:
     os << "cancel " << op.target;
+    break;
+  case Kind::Modify:
+    os << "modify " << op.target << " total " << op.new_total
+       << " px " << op.new_price;
+    break;
   }
   return os.str();
 }
@@ -102,17 +136,26 @@ void run_seed(std::uint32_t seed, int ops, Mix mix) {
     lob::FastBook fast(kMin, kMax, 4096);
     std::mt19937 rng(seed);
     lob::OrderId issued = 0;
+    std::vector<lob::Price> price_of(1, 0);
     for (int step = 0; step < ops; ++step) {
-      const Op op = next_op(rng, issued, mix);
+      const Op op = next_op(rng, issued, price_of, mix);
       Collect expected;
       Collect actual;
-      if (op.is_add) {
-        ref.submit(op.order, expected);
-        fast.submit(op.order, actual);
-        ++issued;
-      } else {
-        ref.cancel(op.target, expected);
-        fast.cancel(op.target, actual);
+      switch (op.kind) {
+        case Kind::Add:
+          ref.submit(op.order, expected);
+          fast.submit(op.order, actual);
+          ++issued;
+          price_of.push_back(op.order.price);
+          break;
+        case Kind::Cancel:
+          ref.cancel(op.target, expected);
+          fast.cancel(op.target, actual);
+          break;
+        case Kind::Modify:
+          ref.modify(op.target, op.new_total, op.new_price, expected);
+          fast.modify(op.target, op.new_total, op.new_price, actual);
+          break;
       }
       ASSERT_EQ(expected.events.size(), actual.events.size()) << describe(seed, step, op);
       for (std::size_t k = 0; k < expected.events.size(); ++k) {
@@ -145,6 +188,14 @@ TEST(Differential, Match) {
   const std::uint32_t n = seed_count(1000);
   for (std::uint32_t seed = 1; seed <= n; ++seed) {
     run_seed(seed, 2000, Mix::Full);
+    if (::testing::Test::HasFailure()) break;  // stop at the first failing seed
+  }
+}
+
+TEST(Differential, Modify) {
+  const std::uint32_t n = seed_count(1000);
+  for (std::uint32_t seed = 1; seed <= n; ++seed) {
+    run_seed(seed, 2000, Mix::Modify);
     if (::testing::Test::HasFailure()) break;  // stop at the first failing seed
   }
 }
