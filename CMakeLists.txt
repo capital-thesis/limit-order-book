@@ -83,3 +83,7 @@ gtest_discover_tests(book_fok_tests)
 add_executable(book_modify_tests tests/book_modify_test.cpp)
 target_link_libraries(book_modify_tests PRIVATE lob_warnings lob_ref GTest::gtest_main)
 gtest_discover_tests(book_modify_tests)
+
+add_executable(event_order_tests tests/event_order_test.cpp)
+target_link_libraries(event_order_tests PRIVATE lob_warnings lob_ref GTest::gtest_main)
+gtest_discover_tests(event_order_tests)
